@@ -32,6 +32,28 @@ flowchart TD
 
 Each cylinder represents a separate PostgreSQL database. The two outbox relays run inside Inventory and Checkout. The mock payment provider runs inside Checkout. Only the gateway has a public domain.
 
+### Data model
+
+The diagram follows a stock row through checkout. The dotted line represents a logical reference across service databases. Checkout enforces uniqueness on `reservation_id` locally.
+
+```mermaid
+erDiagram
+    inventory ||--o{ reservation : holds
+    inventory ||--o{ inventory_outbox : emits
+    reservation ||--o{ reservation_request : resolves
+    reservation ||..o| checkout_order : becomes
+    checkout_order ||--o| mock_payment : schedules
+    checkout_order ||--o{ payment_event : receives
+    checkout_order ||--o{ order_outbox : emits
+```
+
+| Owner | Keys and guarantees |
+|---|---|
+| [Inventory](inventory-service/src/main/resources/db/migration) | One row per `(store_id, product_id)`. Each reservation records quantity, owner, status and expiry. A buyer's `(user_id, idempotency_key)` maps a retry to the original hold. Seed events can exist without a reservation. |
+| [Checkout](checkout-service/src/main/resources/db/migration) | Each order has a unique `(buyer, request_key)`. The mock payment uses the order ID as its primary key. Payment callbacks are deduplicated by event ID. |
+| [Catalog](catalog-service/src/main/resources/db/migration) | `catalog_product` stores the projection per store and product. `catalog_inbox` tracks event IDs and `catalog_sale` tracks sales by reservation ID for restock estimates. |
+| [Notifications](notification-worker/src/main/resources/db/migration) | `notification` records processed events. `notification_dead_letter` retains failed records and can link a replay to the resulting notification. |
+
 ## 2. The last-unit race
 
 For every `(store_id, product_id)`, PostgreSQL enforces nonnegative quantities and the invariant **available + reserved + sold = total**.

@@ -2,6 +2,19 @@
 
 **Live API** [https://blinkut-backend-production.up.railway.app](https://blinkut-backend-production.up.railway.app) · [Health check](https://blinkut-backend-production.up.railway.app/actuator/health) · [OpenAPI](api-gateway/openapi.yaml) · [Inventory events](inventory-service/inventory-event-v1.schema.json) · [Order events](checkout-service/order-event-v1.schema.json)
 
+[Architecture and data model](ARCHITECTURE.md) · [Railway variables](.env.example) · [Test login and checkout](#try-the-api)
+
+## Feature status
+
+| Area | Implementation and evidence |
+|---|---|
+| API and authentication | The gateway exposes the [OpenAPI routes](api-gateway/openapi.yaml). Open the health link to check availability. The API root can return 401. |
+| Inventory and checkout | Railway runs TTL reservations, idempotent checkout and signed mock payments. The recorded runs below cover successful purchases and sold-out responses. Use the local checks for failures and compensation. |
+| Event delivery | Kafka carries outbox events to the catalog projection and notification worker. The [trace below](#observability-verification) follows one paid order. |
+| Spike protection | Redis admission controls, waiting room and catalog cache are implemented. Neither recorded run triggered throttling. |
+| Operations | Railway provides application logs. Grafana, Prometheus and the MCP tool `explain_checkout_spike` run separately. |
+| Extras | Nearest-store reservations and restock suggestions are in the API contract. The recorded load tests do not cover these routes. |
+
 ## Railway results, 27 December 2026
 
 [Recorded k6 results](deployment/railway-k6-results.json) · [Test script](deployment/flash.js) · [Reproduction commands](#smoke-and-load-checks)
@@ -14,6 +27,8 @@
 Both runs targeted a single store and product per run. Neither returned 429. HTTP RPS includes setup and payment waits. The p95 covers all HTTP requests. These runs verify oversell behavior at the tested load. Sustained capacity at 3,000 RPS remains unverified.
 
 ## Try the API
+
+**Test login** — Send `POST /api/eval/setup` without authentication. Take `users[0].token` from the response and select Bearer Token in Postman for buyer requests. No fixed login is required. The payment webhook uses its own signature.
 
 Run in Bash with curl and jq. This creates a unique test store. Keep the buyer token private.
 
@@ -54,6 +69,8 @@ Railway returned 200 UP from the health endpoint and 401 for an anonymous Promet
 The [Grafana dashboard](observability/blinkut.json), Prometheus and [MCP incident tool](observability/README.md) run separately in the local monitoring stack. They are not hosted on this Railway deployment. [Example incident](observability/example-incident.json) uses synthetic local traffic.
 
 ## Railway evaluation deployment
+
+Use [.env.example](.env.example) as a template for Railway Variables. Set the role and port per service using the table below. The launcher reads the process environment directly.
 
 This repository builds one image with three Railway roles. Each role runs in its own service. Keep the repository root as the build context. Set the same random BLINKUT_SECRET (at least 32 random bytes encoded as hex) on each service via Railway variables. Keep it stable across restarts. Never commit it.
 
@@ -96,3 +113,11 @@ The local process run on 27 December 2026 used Java 21, Kafka 4.2.2, PostgreSQL 
 | 1000 | 48 | 30 | 30 | 682 | 288 | 106.58 | 924.256 | 0% | 0 |
 
 The larger run reconciled 30 confirmed orders, 30 notifications and 61 published inventory events. A separate worker interruption during an insert recovered one notification after restart. Catalog replay rebuilt 11 products from 119 events. These measurements do not establish deployed capacity or sustained 3000 RPS.
+
+## AI usage log
+
+| Stage | Assistance |
+|---|---|
+| Design and implementation | ChatGPT and Codex helped design the service boundaries, generate Spring Boot code and migrations, and reason through reservation races and payment retries. |
+| Testing and deployment | AI assisted with Docker and Railway troubleshooting, test scripts, and interpretation of test output. The linked k6 report records the measured results. |
+| Documentation | AI helped draft the API instructions, architecture diagrams and submission checklist. |
