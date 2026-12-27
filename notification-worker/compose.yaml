@@ -1,0 +1,60 @@
+name: blinkut-inventory-dev
+include:
+  - ../checkout-service/compose.yaml
+
+x-notifications: &notifications
+  image: maven:3.9-eclipse-temurin-21
+  working_dir: /project
+  volumes:
+    - ./pom.xml:/project/pom.xml:ro
+    - ./src:/project/src:ro
+    - notification_maven_cache:/root/.m2
+  environment: &database
+    SPRING_DATASOURCE_URL: jdbc:postgresql://notification-db:5432/notifications
+
+services:
+  notification-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: notifications
+      POSTGRES_PASSWORD: notifications_local
+      POSTGRES_DB: notifications
+    ports:
+      - "127.0.0.1:5436:5432"
+    volumes:
+      - notification_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notifications -d notifications"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  notifications:
+    <<: *notifications
+    depends_on:
+      notification-db:
+        condition: service_healthy
+      orders-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *database
+      SERVER_ADDRESS: 0.0.0.0
+      METRICS_SCRAPE_KEY: "${METRICS_SCRAPE_KEY:-}"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      NOTIFICATIONS_JWT_SECRET_BASE64: "${NOTIFICATIONS_JWT_SECRET_BASE64:-${INVENTORY_JWT_SECRET_BASE64:-}}"
+      NOTIFICATIONS_JWT_ISSUER: "${NOTIFICATIONS_JWT_ISSUER:-blinkut}"
+    ports:
+      - "127.0.0.1:8084:8084"
+    command: ["mvn", "-B", "clean", "spring-boot:run"]
+
+  notification-tests:
+    <<: *notifications
+    profiles: ["test"]
+    depends_on:
+      notification-db:
+        condition: service_healthy
+    command: ["mvn", "-B", "clean", "test"]
+
+volumes:
+  notification_data:
+  notification_maven_cache:

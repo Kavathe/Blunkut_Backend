@@ -1,0 +1,74 @@
+# Run from this directory with the three service directories as siblings.
+name: blinkut-inventory-dev
+include:
+  - ../catalog-service/compose.yaml
+
+x-checkout-maven: &checkout-maven
+  image: maven:3.9-eclipse-temurin-21
+  working_dir: /project
+  volumes:
+    - ./pom.xml:/project/pom.xml:ro
+    - ./src:/project/src:ro
+    - checkout_maven_cache:/root/.m2
+  depends_on:
+    checkout-db:
+      condition: service_healthy
+  environment: &checkout-database
+    SPRING_DATASOURCE_URL: jdbc:postgresql://checkout-db:5432/checkout
+
+services:
+  orders-init:
+    image: apache/kafka:4.2.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/opt/kafka/bin/kafka-topics.sh"]
+    command: ["--bootstrap-server", "kafka:29092", "--create", "--if-not-exists",
+              "--topic", "blinkut.orders.v1", "--partitions", "12", "--replication-factor", "1",
+              "--config", "cleanup.policy=delete", "--config", "retention.ms=604800000"]
+
+  checkout-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: checkout
+      POSTGRES_PASSWORD: checkout_local
+      POSTGRES_DB: checkout
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - checkout_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U checkout -d checkout"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  checkout:
+    <<: *checkout-maven
+    environment:
+      <<: *checkout-database
+      SERVER_ADDRESS: 0.0.0.0
+      METRICS_SCRAPE_KEY: "${METRICS_SCRAPE_KEY:-}"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      CHECKOUT_OUTBOX_ENABLED: "${CHECKOUT_OUTBOX_ENABLED:-true}"
+      CHECKOUT_INVENTORY_URL: http://app:8081
+      CHECKOUT_JWT_SECRET_BASE64: "${CHECKOUT_JWT_SECRET_BASE64:-${INVENTORY_JWT_SECRET_BASE64:-}}"
+      CHECKOUT_JWT_ISSUER: "${CHECKOUT_JWT_ISSUER:-blinkut}"
+      INVENTORY_CHECKOUT_KEY: "${INVENTORY_CHECKOUT_KEY:-}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:-}"
+      CHECKOUT_PAYMENT_TIMEOUT: "${CHECKOUT_PAYMENT_TIMEOUT:-2m}"
+      CHECKOUT_MOCK_DELAY: "${CHECKOUT_MOCK_DELAY:-1s}"
+      CHECKOUT_MOCK_FAILURE_PERCENT: "${CHECKOUT_MOCK_FAILURE_PERCENT:-0}"
+      CHECKOUT_MOCK_CALLBACKS: "${CHECKOUT_MOCK_CALLBACKS:-true}"
+    ports:
+      - "127.0.0.1:8083:8083"
+    command: ["mvn", "-B", "clean", "spring-boot:run"]
+
+  checkout-tests:
+    <<: *checkout-maven
+    profiles: ["test"]
+    command: ["mvn", "-B", "clean", "test"]
+
+volumes:
+  checkout_data:
+  checkout_maven_cache:

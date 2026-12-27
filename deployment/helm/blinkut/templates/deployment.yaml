@@ -1,0 +1,104 @@
+{{- $base := include "blinkut.base" . }}
+{{- $v := .Values }}
+{{- $hash := include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+{{- range $name, $svc := $v.services }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $base }}-{{ $name }}
+  labels:
+    {{- include "blinkut.selector" $ctx | nindent 4 }}
+spec:
+  {{- if not $v.autoscaling.enabled }}
+  replicas: {{ $svc.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels:
+      {{- include "blinkut.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "blinkut.selector" $ctx | nindent 8 }}
+      annotations:
+        checksum/config: {{ $hash | quote }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 45
+      {{- with $v.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "blinkut.selector" $ctx | nindent 14 }}
+      containers:
+        - name: {{ $name }}
+          image: "{{ $v.image.prefix }}/{{ $svc.image }}:{{ $v.image.tag }}"
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - name: http
+              containerPort: {{ $svc.port }}
+          envFrom:
+            - configMapRef:
+                name: {{ $base }}-{{ $name }}
+          env:
+            {{- $secrets := dict (printf "%s_JWT_SECRET_BASE64" (upper $name)) "jwt" "METRICS_SCRAPE_KEY" "metrics" }}
+            {{- if ne $name "gateway" }}
+            {{- $_ := set $secrets "SPRING_DATASOURCE_PASSWORD" (printf "%s-db" $name) }}
+            {{- if not $v.local.enabled }}
+            {{- $_ := set $secrets "SPRING_APPLICATION_JSON" (printf "%s-kafka-json" $name) }}
+            {{- end }}
+            {{- end }}
+            {{- if or (eq $name "inventory") (eq $name "checkout") }}
+            {{- $_ := set $secrets "INVENTORY_CHECKOUT_KEY" "checkout-key" }}
+            {{- end }}
+            {{- if eq $name "checkout" }}
+            {{- $_ := set $secrets "PAYMENT_WEBHOOK_SECRET" "webhook" }}
+            {{- end }}
+            {{- if and (not $v.local.enabled) (or (eq $name "gateway") (eq $name "catalog")) }}
+            {{- $_ := set $secrets "SPRING_DATA_REDIS_PASSWORD" (printf "%s-redis" $name) }}
+            {{- end }}
+            {{- range $var, $key := $secrets }}
+            {{- include "blinkut.env" (dict "root" $ "var" $var "key" $key) | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            timeoutSeconds: 3
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            timeoutSeconds: 3
+            periodSeconds: 10
+            failureThreshold: 4
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: http}
+            timeoutSeconds: 4
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 128Mi}
+{{- end }}

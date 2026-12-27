@@ -1,0 +1,32 @@
+# Example external DNS names. Supply your actual endpoints and an immutable image tag.
+profile: production
+local:
+  enabled: false
+existingSecret: blinkut-production
+image:
+  prefix: registry.example.com/blinkut
+  pullPolicy: Always
+services:
+  gateway:       {replicas: 2, maximum: 8}
+  inventory:     {replicas: 3, maximum: 10}
+  catalog:       {replicas: 2, maximum: 6}
+  checkout:      {replicas: 2, maximum: 8}
+  notifications: {replicas: 2, maximum: 4}
+autoscaling:
+  enabled: true
+resources:
+  requests: {cpu: 500m, memory: 512Mi}
+  limits: {cpu: "2", memory: 1Gi}
+payment:
+  mockCallbacks: false
+external:
+  kafka: kafka.example.com:9093
+  databaseHosts:
+    inventory: inventory-db.example.com
+    checkout: checkout-db.example.com
+    catalog: catalog-db.example.com
+    notifications: notifications-db.example.com
+  redisHosts:
+    gateway: admission.example.com
+    catalog: cache.example.com
+  redisPort: 6380

@@ -1,0 +1,61 @@
+name: blinkut-inventory-lite
+
+# Isolated test only. No containers publish ports. Stopping PostgreSQL resets the fixture.
+services:
+  db:
+    image: postgres:17
+    mem_limit: 256m
+    environment:
+      POSTGRES_DB: inventory
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: inventory_local
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=24", "-c", "work_mem=2MB"]
+    tmpfs:
+      - /var/lib/postgresql/data:size=128m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "inventory", "-d", "inventory"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+
+  inventory:
+    build:
+      context: ../inventory-service
+      dockerfile: ../deployment/Dockerfile
+      args:
+        MAVEN_OPTS: "-Xmx384m -XX:ActiveProcessorCount=2"
+    mem_limit: 640m
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SERVER_ADDRESS: "0.0.0.0"
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/inventory
+      SPRING_DATASOURCE_USERNAME: inventory
+      SPRING_DATASOURCE_PASSWORD: inventory_local
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "6"
+      INVENTORY_EVAL_ENABLED: "true"
+      INVENTORY_OUTBOX_ENABLED: "false"
+      INVENTORY_RESERVATION_TTL: 20s
+      LOGGING_LEVEL_ROOT: WARN
+      JAVA_TOOL_OPTIONS: "-Xms64m -Xmx256m -XX:ActiveProcessorCount=2 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        INVENTORY_JWT_SECRET_BASE64=`head -c 32 /dev/urandom | base64`
+        export INVENTORY_JWT_SECRET_BASE64
+        exec java -jar /app/app.jar
+
+  test:
+    image: python:3.12-alpine
+    mem_limit: 96m
+    depends_on:
+      - inventory
+    volumes:
+      - ./test_inventory.py:/check.py:ro
+    command: ["python", "-Bu", "/check.py"]
+
+networks:
+  default:
+    internal: true

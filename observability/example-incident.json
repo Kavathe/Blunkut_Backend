@@ -1,0 +1,86 @@
+{
+  "from": "2026-12-27T13:54:00+05:30",
+  "until_exclusive": "2026-12-27T13:55:00+05:30",
+  "warnings": [
+    "baseline has incomplete api-gateway metrics.",
+    "baseline has incomplete checkout-service metrics."
+  ],
+  "incident": {
+    "estimated_per_minute": {
+      "api-gateway": {
+        "client_error": 0.0,
+        "ok": 0.0,
+        "server_error": 4.024,
+        "shed": 0.0
+      },
+      "checkout-service": {
+        "client_error": 0.0,
+        "ok": 0.0,
+        "server_error": 4.081,
+        "shed": 0.0
+      }
+    },
+    "successful_scrapes": {
+      "checkout-service": 12,
+      "notification-worker": 12,
+      "api-gateway": 12,
+      "catalog-service": 12,
+      "inventory-service": 5
+    },
+    "expected_per_target": 12
+  },
+  "baseline": {
+    "estimated_per_minute": {
+      "api-gateway": {
+        "client_error": 0.0,
+        "ok": 0.603,
+        "server_error": 0.0,
+        "shed": 0.0
+      },
+      "checkout-service": {
+        "client_error": 0.0,
+        "ok": 0.61,
+        "server_error": 0.0,
+        "shed": 0.0
+      }
+    },
+    "successful_scrapes": {
+      "checkout-service": 14,
+      "notification-worker": 14,
+      "api-gateway": 16,
+      "catalog-service": 13,
+      "inventory-service": 13
+    },
+    "expected_per_target": 60
+  },
+  "logs": {
+    "status_by_hop": {
+      "api-gateway": {
+        "503": 4
+      },
+      "checkout-service": {
+        "503": 4
+      }
+    },
+    "failure_reasons_by_hop": {
+      "api-gateway": {
+        "UNKNOWN": 4
+      },
+      "checkout-service": {
+        "INVENTORY_IO": 4
+      }
+    },
+    "matched_5xx": {
+      "INVENTORY_IO": 4
+    },
+    "example_correlation_ids": [
+      "incident-0",
+      "incident-1",
+      "incident-2"
+    ],
+    "saga_retries": 0,
+    "malformed_lines": 0,
+    "truncated": false
+  },
+  "answer": "api-gateway recorded approximately 4.024 HTTP 5xx/min. The partial baseline estimates 0/min from 16/60 successful scrapes. checkout-service recorded approximately 4.081 HTTP 5xx/min. The partial baseline estimates 0/min from 14/60 successful scrapes. Checkout could not complete the Inventory HTTP exchange on 4 matched gateway and Checkout 5xx requests. Inventory passed 5/12 expected scrapes in that minute. A missed scrape alone cannot establish a cause."
+}

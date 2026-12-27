@@ -1,0 +1,151 @@
+openapi: 3.0.3
+info:
+  title: Blinkut Checkout
+  version: 1.0.0
+  description: One order and one simulated payment per existing Inventory reservation.
+servers:
+  - url: http://localhost:8083
+security:
+  - buyer: []
+paths:
+  /api/checkout:
+    post:
+      operationId: startCheckout
+      summary: Check a reservation and begin payment or replay an earlier checkout
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Case-sensitive and scoped to the buyer. Reuse only with the original reservation.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '\S'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reservation_id]
+              properties:
+                reservation_id: {type: string, format: uuid}
+      responses:
+        '200':
+          $ref: '#/components/responses/Order'
+        '400':
+          description: Missing, repeated or invalid key, malformed request or missing reservation ID
+        '401':
+          description: Invalid or missing bearer token
+        '403':
+          description: Missing checkout scope
+        '404':
+          description: Unknown reservation or wrong owner
+        '409':
+          description: Inactive hold, reservation already checked out under another key or key reused for different input
+        '415':
+          description: Expected application/json
+        '503':
+          description: Inventory unavailable. Retry the original request with the same key.
+  /api/orders/{id}:
+    get:
+      operationId: getOrder
+      summary: Read the buyer's current order status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          $ref: '#/components/responses/Order'
+        '400':
+          description: Invalid UUID
+        '401':
+          description: Invalid or missing bearer token
+        '403':
+          description: Missing checkout scope
+        '404':
+          description: Unknown order or wrong owner
+  /api/payments/webhook:
+    post:
+      operationId: receivePayment
+      summary: Accept the signed payment result
+      description: |
+        Sign the ASCII timestamp, one period and the exact request bytes using HMAC-SHA256.
+        A repeated event ID with the same order ID and outcome is safe. Delivery is at least once.
+        Re-sign retries with a current timestamp and keep the original event ID.
+      security:
+        - webhook: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentEvent'
+            example:
+              event_id: 16d47237-9cb3-4eac-be11-ba6ada8b1cab
+              order_id: d9479cff-50ba-4948-9491-ccbb56d01600
+              status: SUCCESS
+      responses:
+        '200':
+          description: Callback committed or previously accepted. Settlement is asynchronous.
+        '400':
+          description: Invalid payment event
+        '401':
+          description: Missing, repeated, malformed, stale or incorrect signature
+        '404':
+          description: Unknown order
+        '409':
+          description: Previously used event ID with different fields
+        '415':
+          description: Expected application/json
+components:
+  securitySchemes:
+    buyer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        HS256. Requires sub, exp, audience blinkut-checkout, scope checkout:order
+        and the configured issuer (blinkut or blinkut-eval).
+    webhook:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: "t=<Unix seconds>,v1=<64 hex digits>. Timestamp must be within 300 seconds of the receiver."
+  responses:
+    Order:
+      description: Same order ID on retry. Status is the latest committed state.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Order'
+  schemas:
+    Order:
+      type: object
+      required: [id, status]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        status:
+          type: string
+          enum: [PENDING_PAYMENT, CONFIRMING, CONFIRMED, RELEASING, RELEASING_PAID, CANCELLED, REFUND_PENDING, REFUNDED, REVIEW_REQUIRED]
+    PaymentEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, order_id, status]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+          description: Unique provider event ID, stable across delivery retries.
+        order_id:
+          type: string
+          format: uuid
+          description: Checkout order ID, also the mock payment identity.
+        status:
+          type: string
+          enum: [SUCCESS, FAILED]

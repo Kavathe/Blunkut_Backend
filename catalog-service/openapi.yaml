@@ -1,0 +1,209 @@
+openapi: 3.0.3
+info:
+  title: Blinkut Catalog API
+  version: 1.1.0
+  description: Read-only product availability projected from committed inventory events.
+servers:
+  - url: http://localhost:8082
+paths:
+  /api/stores/{storeId}/products:
+    get:
+      operationId: getStoreProducts
+      summary: List the last projected stock for a store
+      description: |
+        Products are sorted by product ID and include sold-out items.
+        A store with no projected rows returns an empty list. Availability
+        can lag writes. Only Inventory can grant a reservation.
+      security:
+        - buyer: []
+      parameters:
+        - in: path
+          name: storeId
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: '\S'
+          example: S001
+      responses:
+        '200':
+          description: Last projected stock for this store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreListing'
+              example:
+                store_id: S001
+                products:
+                  - product_id: P001
+                    available: 3
+                    inventory_version: 1
+        '400':
+          description: Invalid store ID
+        '401':
+          description: Missing or invalid bearer access token
+        '403':
+          description: Valid access token without catalog:read scope
+        '503':
+          description: Catalog database unavailable on a cache miss
+  /api/stores/{storeId}/restock-suggestions:
+    get:
+      operationId: getRestockSuggestions
+      summary: Estimate the units needed to cover future demand at a store
+      description: |
+        Read-only operator report based on confirmed inventory quantities in the configured rolling window.
+        A new evaluation seed resets sales for the product. Products are sorted by suggested_qty descending,
+        then product_id ascending. A store without projected stock returns an empty products list.
+        Results may lag while inventory events are in flight. This operation never changes stock.
+      security:
+        - restockOperator: []
+      parameters:
+        - in: path
+          name: storeId
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: '\S'
+          example: S001
+      responses:
+        '200':
+          description: Demand estimates at one evaluation instant
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestockReport'
+              example:
+                store_id: S001
+                as_of: '2026-12-27T14:33:00Z'
+                window_minutes: 60
+                cover_minutes: 120
+                products:
+                  - product_id: tea
+                    available: 2
+                    inventory_version: 2
+                    units_sold: 3
+                    units_per_hour: 3.0
+                    target_stock: 6
+                    suggested_qty: 4
+        '400':
+          description: Invalid store ID
+        '401':
+          description: Missing or invalid bearer credential
+        '403':
+          description: Insufficient permission for the report
+        '503':
+          description: Catalog database unavailable
+components:
+  securitySchemes:
+    restockOperator:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Requires audience blinkut-catalog and scope restock:read. Buyer tokens do not grant this scope.
+    buyer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Requires audience blinkut-catalog and scope catalog:read.
+  schemas:
+    RestockReport:
+      type: object
+      additionalProperties: false
+      required: [store_id, as_of, window_minutes, cover_minutes, products]
+      properties:
+        store_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        as_of:
+          type: string
+          format: date-time
+          description: UTC end of the event-time window, inclusive
+        window_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Sales lookback in minutes, excluding the lower boundary
+        cover_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Future minutes of demand to cover
+        products:
+          type: array
+          items:
+            $ref: '#/components/schemas/RestockSuggestion'
+    RestockSuggestion:
+      type: object
+      additionalProperties: false
+      required: [product_id, available, inventory_version, units_sold, units_per_hour, target_stock, suggested_qty]
+      properties:
+        product_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        available:
+          type: integer
+          format: int32
+          minimum: 0
+        inventory_version:
+          type: integer
+          format: int64
+          minimum: 0
+        units_sold:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Confirmed units since the latest seed within the lookback
+        units_per_hour:
+          type: number
+          minimum: 0
+          description: Units sold times 60 divided by window minutes, rounded to four decimal places
+        target_stock:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Ceiling of units sold times cover minutes divided by window minutes
+        suggested_qty:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Target stock minus currently available units, floored at zero
+    StoreListing:
+      type: object
+      additionalProperties: false
+      required: [store_id, products]
+      properties:
+        store_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        products:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+    Product:
+      type: object
+      additionalProperties: false
+      required: [product_id, available, inventory_version]
+      properties:
+        product_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        available:
+          type: integer
+          format: int32
+          minimum: 0
+        inventory_version:
+          type: integer
+          format: int64
+          minimum: 0

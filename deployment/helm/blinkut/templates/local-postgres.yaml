@@ -1,0 +1,57 @@
+{{- if .Values.local.enabled }}
+{{- range $db := list "inventory" "catalog" "checkout" "notifications" }}
+{{- $full := printf "%s-%s-db" (include "blinkut.base" $) $db }}
+{{- $ctx := dict "root" $ "name" (printf "%s-db" $db) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "blinkut.selector" $ctx | nindent 4 }}
+  ports:
+    - {name: postgres, port: 5432}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $full }}
+spec:
+  serviceName: {{ $full }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "blinkut.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "blinkut.selector" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {fsGroup: 999, runAsUser: 999, runAsGroup: 999}
+      containers:
+        - name: postgres
+          image: {{ $.Values.local.postgresImage | quote }}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          env:
+            - {name: POSTGRES_DB, value: {{ $db | quote }}}
+            - {name: POSTGRES_USER, value: {{ $db | quote }}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            {{- include "blinkut.env" (dict "root" $ "var" "POSTGRES_PASSWORD" "key" (printf "%s-db" $db)) | nindent 12 }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "{{ $db }}", "-d", "{{ $db }}"]
+            periodSeconds: 3
+            timeoutSeconds: 2
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+  volumeClaimTemplates:
+    {{- include "blinkut.claim" (dict "root" $ "size" $.Values.local.databaseSize) | nindent 4 }}
+{{- end }}
+{{- end }}

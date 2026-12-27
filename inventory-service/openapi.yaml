@@ -1,0 +1,480 @@
+openapi: 3.0.3
+info:
+  title: Blinkut Inventory API
+  version: 0.4.0
+  description: Buyer and private service operations for Blinkut Inventory.
+servers:
+  - url: http://localhost:8081
+    description: Local development
+paths:
+  /api/eval/setup:
+    post:
+      operationId: setupEvaluation
+      summary: Seed one store and product and issue test buyer JWTs
+      description: |
+        Available only on isolated evaluation deployments with INVENTORY_EVAL_ENABLED=true.
+        No login is required. Each call issues fresh users. Existing active holds block a reset.
+        A successful reset replaces the previous stock baseline and records InventorySeeded.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationRequest'
+            example:
+              store_id: S001
+              product_id: P001
+              stock: 5
+              users: 2
+      responses:
+        '200':
+          description: Stock committed. Use each token as a Bearer credential for one hour.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationResponse'
+        '400':
+          description: Invalid identifiers, stock, user count or JSON
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Evaluation is disabled
+        '409':
+          description: ACTIVE_RESERVATIONS prevents reseeding stock held by buyers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '415':
+          description: The request must use application/json
+        '500':
+          description: Unexpected server error
+        '503':
+          description: Temporary database failure
+  /api/cart/reserve:
+    post:
+      operationId: reserveStock
+      summary: Reserve a quantity of one product at one store
+      description: |
+        The buyer comes from the authenticated identity. The default hold lasts five minutes.
+        An exact retry with the same key returns the original ID even for a terminal hold.
+        It never renews the hold. A new purchase needs a new key.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: One case-sensitive key per intended reservation and buyer. Omit for a fresh attempt.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '\S'
+          example: cart-attempt-42
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReserveRequest'
+            example:
+              store_id: S001
+              product_id: P001
+              qty: 2
+      responses:
+        '200':
+          description: Reservation created or previous ID replayed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReserveResponse'
+        '400':
+          description: Invalid fields, malformed JSON or invalid idempotency header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: VALIDATION_FAILED
+                message: Invalid request.
+                fields:
+                  qty: must be greater than 0
+        '401':
+          description: Missing or invalid authentication
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+                example: Bearer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Valid JWT without inventory:reserve permission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: SOLD_OUT for missing or insufficient inventory, IDEMPOTENCY_CONFLICT for different inputs under the same key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              examples:
+                soldOut:
+                  value:
+                    code: SOLD_OUT
+                    message: Insufficient stock for this quantity.
+                    fields: {}
+                changedRequest:
+                  value:
+                    code: IDEMPOTENCY_CONFLICT
+                    message: Key already used for another request.
+                    fields: {}
+        '415':
+          description: The request must use application/json
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: This instance has no free reservation slots. Retry with the same key after the delay.
+          headers:
+            Retry-After:
+              required: true
+              description: Delay in seconds
+              schema:
+                type: integer
+                minimum: 1
+                example: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Temporary database failure. Retry with the original key to avoid a duplicate hold.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/cart/reserve/nearest:
+    post:
+      operationId: reserveNearestStock
+      summary: Reserve from the closest mapped store with enough available stock
+      description: |
+        Provide the buyer's location in decimal degrees. Distances are great-circle distances.
+        The entire quantity must fit at one mapped store. Equal distances use store ID order.
+        A retry replays the original store and reservation, even after expiry or stock changes.
+        A key cannot be shared between this endpoint and explicit-store reservation.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: One case-sensitive key per intended reservation and buyer. Omit for a fresh attempt.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '\S'
+          example: cart-attempt-42
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NearestReserveRequest'
+            example:
+              location:
+                latitude: 18.5204
+                longitude: 73.8567
+              product_id: P001
+              qty: 2
+      responses:
+        '200':
+          description: Reservation and selected store, including on retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NearestReserveResponse'
+        '400':
+          description: Invalid fields, malformed JSON or invalid idempotency header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: VALIDATION_FAILED
+                message: Invalid request.
+                fields:
+                  qty: must be greater than 0
+        '401':
+          description: Missing or invalid authentication
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+                example: Bearer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Valid JWT without inventory:reserve permission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: SOLD_OUT when no mapped store has the full quantity, IDEMPOTENCY_CONFLICT for different inputs under the same key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              examples:
+                soldOut:
+                  value:
+                    code: SOLD_OUT
+                    message: Insufficient stock for this quantity.
+                    fields: {}
+                changedRequest:
+                  value:
+                    code: IDEMPOTENCY_CONFLICT
+                    message: Key already used for another request.
+                    fields: {}
+        '415':
+          description: The request must use application/json
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: This instance has no free reservation slots. Retry with the same key after the delay.
+          headers:
+            Retry-After:
+              required: true
+              description: Delay in seconds
+              schema:
+                type: integer
+                minimum: 1
+                example: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Temporary database failure. Retry with the original key to avoid a duplicate hold.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /internal/reservations/{id}/{action}:
+    post:
+      operationId: settleReservation
+      summary: Checkout only. Inspect, confirm or release an existing hold.
+      description: |
+        Check returns a snapshot and never renews a hold. Confirm and release apply the
+        TTL under lock. Terminal retries always return the actual stored result.
+        Keep this route private. A public buyer token alone cannot authorize settlement.
+      security:
+        - checkoutKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: action
+          in: path
+          required: true
+          schema: {type: string, enum: [check, confirm, release]}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [buyer]
+              properties:
+                buyer: {type: string, minLength: 1, maxLength: 128}
+      responses:
+        '200':
+          description: Actual reservation status. A successful HTTP response alone does not imply confirmation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ACTIVE, CONFIRMED, RELEASED, EXPIRED]}
+        '400':
+          description: Invalid identifier or body
+        '401':
+          description: Missing or incorrect service key
+        '403':
+          description: Authenticated buyer lacks service access
+        '404':
+          description: Unknown hold or wrong owner
+        '503':
+          description: Unknown outcome. Retry the same operation.
+components:
+  securitySchemes:
+    checkoutKey:
+      type: apiKey
+      in: header
+      name: X-Checkout-Key
+      description: Private service key shared by Checkout and Inventory only.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        HS256 access token for audience blinkut-inventory with an unexpired exp claim,
+        buyer ID in sub and inventory:reserve scope. Issuer is blinkut-eval when evaluation
+        is enabled and blinkut otherwise. Evaluation tokens also carry audiences blinkut-catalog, blinkut-checkout and blinkut-notifications, with scopes catalog:read, checkout:order and notifications:read. Keep secrets and test data separate by environment.
+  schemas:
+    EvaluationRequest:
+      type: object
+      additionalProperties: false
+      required: [store_id, product_id, stock, users]
+      properties:
+        store_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        product_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        stock:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 2147483647
+        users:
+          type: integer
+          minimum: 1
+          maximum: 50000
+        location:
+          $ref: '#/components/schemas/Location'
+    EvaluationResponse:
+      type: object
+      additionalProperties: false
+      required: [users]
+      properties:
+        users:
+          type: array
+          minItems: 1
+          maxItems: 50000
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, token]
+            properties:
+              id:
+                type: string
+                format: uuid
+              token:
+                type: string
+                description: Raw signed JWT. Prefix with Bearer when building the Authorization header.
+                minLength: 1
+    InventoryIdentifier:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^(?=.*\S)[^\x00]+$'
+    Location:
+      type: object
+      description: Signed decimal degrees. In evaluation setup these are the store coordinates. For nearest reservations they are the delivery coordinates.
+      additionalProperties: false
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+    NearestReserveRequest:
+      type: object
+      additionalProperties: false
+      required: [product_id, qty, location]
+      properties:
+        product_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        qty:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 2147483647
+        location:
+          $ref: '#/components/schemas/Location'
+    NearestReserveResponse:
+      type: object
+      additionalProperties: false
+      required: [reservation_id, store_id]
+      properties:
+        reservation_id:
+          type: string
+          format: uuid
+        store_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+    ReserveRequest:
+      type: object
+      additionalProperties: false
+      required: [store_id, product_id, qty]
+      properties:
+        store_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        product_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        qty:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 2147483647
+    ReserveResponse:
+      type: object
+      additionalProperties: false
+      required: [reservation_id]
+      properties:
+        reservation_id:
+          type: string
+          format: uuid
+    ApiError:
+      type: object
+      additionalProperties: false
+      required: [code, message, fields]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        fields:
+          type: object
+          additionalProperties:
+            type: string

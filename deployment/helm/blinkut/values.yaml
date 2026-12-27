@@ -1,0 +1,58 @@
+# default = private demo with the stock reset route disabled
+profile: private
+existingSecret: ""
+image:
+  prefix: blinkut
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+services:
+  gateway:       {image: api-gateway,         port: 8080, replicas: 1, maximum: 6}
+  inventory:     {image: inventory-service,   port: 8081, replicas: 1, maximum: 6}
+  catalog:       {image: catalog-service,     port: 8082, replicas: 1, maximum: 6}
+  checkout:      {image: checkout-service,    port: 8083, replicas: 1, maximum: 6}
+  notifications: {image: notification-worker, port: 8084, replicas: 1, maximum: 4}
+resources:
+  requests: {cpu: 200m, memory: 384Mi}
+  limits: {cpu: "2", memory: 768Mi}
+autoscaling:
+  enabled: false
+  targetCPU: 65
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecret: ""
+
+# Only for private/evaluation releases. Requires dynamic volume provisioning.
+local:
+  enabled: true
+  storageClass: ""
+  postgresImage: postgres:17
+  redisImage: redis:7.4-alpine
+  kafkaImage: apache/kafka:4.2.2
+  databaseSize: 2Gi
+  kafkaSize: 4Gi
+  admissionSize: 1Gi
+external:
+  kafka: ""
+  databaseHosts: {}
+  redisHosts: {}
+  redisPort: 6379
+  databasePort: 5432
+
+# Same policy on every replica. Keep both outbox publishers enabled.
+flash:
+  products: "*"
+  rate: 100
+  burst: 100
+  queueCapacity: 5000
+catalog:
+  generation: v1
+  restockWindowMinutes: 60
+  restockCoverMinutes: 120
+payment:
+  mockCallbacks: true
+  mockFailurePercent: 0
+  mockDelay: 1s
+testImage: curlimages/curl:8.12.1

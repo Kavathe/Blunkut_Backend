@@ -1,0 +1,77 @@
+# Keep the two service folders next to each other. Compose resolves included
+# paths relative to inventory-service, preserving its independent dev stack.
+name: blinkut-inventory-dev
+include:
+  - ../inventory-service/compose.yaml
+
+x-catalog-maven: &catalog-maven
+  image: maven:3.9-eclipse-temurin-21
+  working_dir: /project
+  volumes:
+    - ./pom.xml:/project/pom.xml:ro
+    - ./src:/project/src:ro
+    - catalog_maven_cache:/root/.m2
+  environment: &catalog-environment
+    SPRING_DATASOURCE_URL: jdbc:postgresql://catalog-db:5432/catalog
+    SPRING_DATA_REDIS_HOST: redis
+
+services:
+  catalog-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: catalog
+      POSTGRES_PASSWORD: catalog_local
+      POSTGRES_DB: catalog
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - catalog_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U catalog -d catalog"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  catalog:
+    <<: *catalog-maven
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+    environment:
+      <<: *catalog-environment
+      SERVER_ADDRESS: 0.0.0.0
+      METRICS_SCRAPE_KEY: "${METRICS_SCRAPE_KEY:-}"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      RESTOCK_WINDOW_MINUTES: "${RESTOCK_WINDOW_MINUTES:-60}"
+      RESTOCK_COVER_MINUTES: "${RESTOCK_COVER_MINUTES:-120}"
+      CATALOG_GENERATION: "${CATALOG_GENERATION:-v1}"
+      CATALOG_JWT_SECRET_BASE64: "${CATALOG_JWT_SECRET_BASE64:-${INVENTORY_JWT_SECRET_BASE64:-}}"
+      CATALOG_JWT_ISSUER: "${CATALOG_JWT_ISSUER:-blinkut}"
+    ports:
+      - "127.0.0.1:8082:8082"
+    command: ["mvn", "-B", "clean", "spring-boot:run"]
+
+  catalog-tests:
+    <<: *catalog-maven
+    profiles: ["test"]
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["mvn", "-B", "clean", "test"]
+
+volumes:
+  catalog_data:
+  catalog_maven_cache:

@@ -1,0 +1,73 @@
+{{- include "blinkut.safe" . }}
+{{- $v := .Values }}
+{{- $base := include "blinkut.base" . }}
+{{- $eval := eq $v.profile "evaluation" }}
+{{- range $name, $svc := $v.services }}
+{{- $db := ne $name "gateway" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $base }}-{{ $name }}
+  labels:
+    {{- include "blinkut.selector" (dict "root" $ "name" $name) | nindent 4 }}
+data:
+  SERVER_ADDRESS: "0.0.0.0"
+  SERVER_PORT: {{ $svc.port | quote }}
+  SERVER_SHUTDOWN: graceful
+  SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE: 20s
+  MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+  MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE: {{ ternary "readinessState,db" "readinessState" $db | quote }}
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=60 -XX:+ExitOnOutOfMemoryError"
+  {{- if $db }}
+  SPRING_DATASOURCE_USERNAME: {{ $name | quote }}
+  SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "10"
+  SPRING_FLYWAY_CONNECT_RETRIES: "20"
+  {{- if $v.local.enabled }}
+  SPRING_DATASOURCE_URL: "jdbc:postgresql://{{ $base }}-{{ $name }}-db:5432/{{ $name }}"
+  KAFKA_BOOTSTRAP_SERVERS: "{{ $base }}-kafka:9092"
+  {{- else }}
+  SPRING_DATASOURCE_URL: "jdbc:postgresql://{{ required (printf "Missing DB host for %s" $name) (index $v.external.databaseHosts $name) }}:{{ $v.external.databasePort }}/{{ $name }}?sslmode=verify-full&sslfactory=org.postgresql.ssl.DefaultJavaSSLFactory"
+  KAFKA_BOOTSTRAP_SERVERS: {{ required "Set external.kafka" $v.external.kafka | quote }}
+  SPRING_KAFKA_SECURITY_PROTOCOL: SASL_SSL
+  {{- end }}
+  {{- end }}
+  {{- if or (eq $name "gateway") (eq $name "catalog") }}
+  {{- if $v.local.enabled }}
+  SPRING_DATA_REDIS_HOST: "{{ $base }}-{{ ternary "admission" "cache" (eq $name "gateway") }}"
+  SPRING_DATA_REDIS_PORT: "6379"
+  {{- else }}
+  SPRING_DATA_REDIS_HOST: {{ required (printf "Missing Redis host for %s" $name) (index $v.external.redisHosts $name) | quote }}
+  SPRING_DATA_REDIS_PORT: {{ $v.external.redisPort | quote }}
+  SPRING_DATA_REDIS_SSL_ENABLED: "true"
+  {{- end }}
+  {{- end }}
+  {{- if or (eq $name "gateway") (eq $name "inventory") }}
+  INVENTORY_EVAL_ENABLED: {{ $eval | quote }}
+  {{- else }}
+  {{ upper $name }}_JWT_ISSUER: {{ ternary "blinkut-eval" "blinkut" $eval | quote }}
+  {{- end }}
+  {{- if eq $name "gateway" }}
+  {{- range $target, $backend := $v.services }}
+  {{- if ne $target "gateway" }}
+  {{ upper $target }}_URL: "http://{{ $base }}-{{ $target }}:{{ $backend.port }}"
+  {{- end }}
+  {{- end }}
+  FLASH_PRODUCTS: {{ $v.flash.products | quote }}
+  FLASH_RATE: {{ $v.flash.rate | quote }}
+  FLASH_BURST: {{ $v.flash.burst | quote }}
+  QUEUE_CAPACITY: {{ $v.flash.queueCapacity | quote }}
+  {{- else if eq $name "inventory" }}
+  INVENTORY_OUTBOX_ENABLED: "true"
+  {{- else if eq $name "catalog" }}
+  CATALOG_GENERATION: {{ $v.catalog.generation | quote }}
+  RESTOCK_WINDOW_MINUTES: {{ $v.catalog.restockWindowMinutes | quote }}
+  RESTOCK_COVER_MINUTES: {{ $v.catalog.restockCoverMinutes | quote }}
+  {{- else if eq $name "checkout" }}
+  CHECKOUT_INVENTORY_URL: "http://{{ $base }}-inventory:{{ $v.services.inventory.port }}"
+  CHECKOUT_OUTBOX_ENABLED: "true"
+  CHECKOUT_MOCK_CALLBACKS: {{ $v.payment.mockCallbacks | quote }}
+  CHECKOUT_MOCK_FAILURE_PERCENT: {{ $v.payment.mockFailurePercent | quote }}
+  CHECKOUT_MOCK_DELAY: {{ $v.payment.mockDelay | quote }}
+  {{- end }}
+{{- end }}

@@ -1,0 +1,99 @@
+{{- if .Values.local.enabled }}
+{{- $host := printf "%s-kafka" (include "blinkut.base" .) }}
+{{- $ctx := dict "root" . "name" "kafka" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $host }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "blinkut.selector" $ctx | nindent 4 }}
+  ports:
+    - {name: broker, port: 9092}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $host }}
+spec:
+  serviceName: {{ $host }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "blinkut.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "blinkut.selector" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: {fsGroup: 1000}
+      containers:
+        - name: kafka
+          image: {{ .Values.local.kafkaImage | quote }}
+          ports:
+            - {name: broker, containerPort: 9092}
+          env:
+            - {name: CLUSTER_ID, value: "MkU3OEVBNTcwNTJENDM2Qk"}
+            - {name: KAFKA_NODE_ID, value: "1"}
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://{{ $host }}:9092"}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"}
+            - {name: KAFKA_INTER_BROKER_LISTENER_NAME, value: PLAINTEXT}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093"}
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS, value: "3"}
+            - {name: KAFKA_AUTO_CREATE_TOPICS_ENABLE, value: "false"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xms256m -Xmx512m"}
+            - {name: KAFKA_LOG_DIRS, value: /var/lib/kafka/data/logs}
+          readinessProbe:
+            tcpSocket: {port: broker}
+            periodSeconds: 4
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "2", memory: 1280Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/kafka/data}
+  volumeClaimTemplates:
+    {{- include "blinkut.claim" (dict "root" $ "size" .Values.local.kafkaSize) | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $host }}-topics-{{ .Release.Revision }}
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 540
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        {{- include "blinkut.selector" (dict "root" . "name" "topics") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: topics
+          image: {{ .Values.local.kafkaImage | quote }}
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              for topic in blinkut.inventory.v1 blinkut.orders.v1; do
+                /opt/kafka/bin/kafka-topics.sh --bootstrap-server {{ $host }}:9092 \
+                  --create --if-not-exists --topic "$topic" --partitions 12 \
+                  --replication-factor 1 --config cleanup.policy=delete --config retention.ms=604800000
+              done
+          env:
+            - {name: KAFKA_HEAP_OPTS, value: "-Xms64m -Xmx256m"}
+          resources:
+            requests: {cpu: 100m, memory: 192Mi}
+            limits: {cpu: "1", memory: 512Mi}
+{{- end }}

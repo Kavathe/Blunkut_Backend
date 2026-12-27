@@ -1,0 +1,80 @@
+# The gateway is the single client entry point. The sibling development ports stay loopback-only.
+name: blinkut-inventory-dev
+include:
+  - ../notification-worker/compose.yaml
+
+x-gateway: &gateway
+  image: maven:3.9-eclipse-temurin-21
+  working_dir: /project
+  volumes:
+    - ./pom.xml:/project/pom.xml:ro
+    - ./src:/project/src:ro
+    - gateway_maven_cache:/root/.m2
+
+services:
+  admission-redis:
+    image: redis:7.4-alpine
+    # Keep waiting positions out of Catalog's evictable cache. Reject new writes on memory pressure.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - admission_data:/data
+    ports:
+      - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  gateway:
+    <<: *gateway
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      METRICS_SCRAPE_KEY: "${METRICS_SCRAPE_KEY:-}"
+      INVENTORY_URL: http://app:8081
+      CATALOG_URL: http://catalog:8082
+      CHECKOUT_URL: http://checkout:8083
+      NOTIFICATIONS_URL: http://notifications:8084
+      SPRING_DATA_REDIS_HOST: admission-redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      INVENTORY_EVAL_ENABLED: "${INVENTORY_EVAL_ENABLED:-false}"
+      GATEWAY_JWT_SECRET_BASE64: "${GATEWAY_JWT_SECRET_BASE64:-${INVENTORY_JWT_SECRET_BASE64:-}}"
+      FLASH_PRODUCTS: "${FLASH_PRODUCTS:-*}"
+      FLASH_RATE: "${FLASH_RATE:-100}"
+      FLASH_BURST: "${FLASH_BURST:-100}"
+      QUEUE_CAPACITY: "${QUEUE_CAPACITY:-5000}"
+      QUEUE_TTL_SECONDS: "${QUEUE_TTL_SECONDS:-15}"
+      RESERVE_MAX_IN_FLIGHT: "${RESERVE_MAX_IN_FLIGHT:-24}"
+      RESERVE_RATE: "${RESERVE_RATE:-5}"
+      RESERVE_BURST: "${RESERVE_BURST:-10}"
+      CHECKOUT_MAX_IN_FLIGHT: "${CHECKOUT_MAX_IN_FLIGHT:-48}"
+      CHECKOUT_RATE: "${CHECKOUT_RATE:-3}"
+      CHECKOUT_BURST: "${CHECKOUT_BURST:-6}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    command: ["mvn", "-B", "clean", "spring-boot:run"]
+
+  gateway-test-redis:
+    image: redis:7.4-alpine
+    profiles: ["test"]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  gateway-tests:
+    <<: *gateway
+    profiles: ["test"]
+    depends_on:
+      gateway-test-redis:
+        condition: service_healthy
+    environment:
+      SPRING_DATA_REDIS_HOST: gateway-test-redis
+      SPRING_DATA_REDIS_PORT: "6379"
+    command: ["mvn", "-B", "clean", "test"]
+
+volumes:
+  gateway_maven_cache:
+  admission_data:

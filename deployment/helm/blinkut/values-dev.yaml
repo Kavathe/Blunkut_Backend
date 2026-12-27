@@ -1,0 +1,8 @@
+# Disposable evaluation data only. Used by deployment/local.py.
+profile: evaluation
+image:
+  pullPolicy: Never
+flash:
+  products: HOT
+  rate: 1
+  burst: 1

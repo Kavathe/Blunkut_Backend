@@ -1,0 +1,1030 @@
+openapi: 3.0.3
+info:
+  title: Blinkut public gateway
+  version: 1.2.0
+  description: One entry point for the flash sale. JWT permissions are checked per route. POST bodies are limited
+    to 8192 bytes. When a request receives 429, wait at least Retry-After seconds and repeat the same request with
+    its original key. A waiting position does not allocate stock. Timeouts may have unknown outcomes.
+servers:
+- url: http://localhost:8080
+paths:
+  /api/eval/setup:
+    post:
+      operationId: setupEvaluation
+      summary: Seed one store and product and issue test buyer JWTs
+      description: 'Available only on isolated evaluation deployments with INVENTORY_EVAL_ENABLED=true.
+
+        No login is required. Each call issues fresh users. Existing active holds block a reset.
+
+        A successful reset replaces the previous stock baseline and records InventorySeeded.
+
+        '
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationRequest'
+            example:
+              store_id: S001
+              product_id: P001
+              stock: 5
+              users: 2
+      responses:
+        '200':
+          description: Stock committed. Use each token as a Bearer credential for one hour.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationResponse'
+        '400':
+          description: Invalid identifiers, stock, user count or JSON
+        '404':
+          description: Evaluation is disabled
+        '409':
+          description: ACTIVE_RESERVATIONS prevents reseeding stock held by buyers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '413':
+          description: The request body exceeds 8192 bytes.
+        '415':
+          description: The request must use application/json
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Unexpected server error
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          description: Temporary database failure
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - inventory-service
+  /api/cart/reserve:
+    post:
+      operationId: reserveStock
+      summary: Reserve a quantity of one product at one store
+      description: "The buyer comes from the authenticated identity. The default hold lasts five minutes.\nAn exact\
+        \ retry with the same key returns the original ID even for a terminal hold.\nIt never renews the hold. A\
+        \ new purchase needs a new key.\n A queued buyer retries this endpoint with the same token and request.\
+        \ Positions are scoped to buyer, store and product. A place is not a reservation."
+      security:
+      - inventoryBuyer: []
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        description: One case-sensitive key per intended reservation and buyer. Omit for a fresh attempt.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: \S
+        example: cart-attempt-42
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReserveRequest'
+            example:
+              store_id: S001
+              product_id: P001
+              qty: 2
+      responses:
+        '200':
+          description: Reservation created or previous ID replayed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReserveResponse'
+        '400':
+          description: Invalid fields, malformed JSON or invalid idempotency header
+        '401':
+          description: Missing or invalid authentication
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+                example: Bearer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Token lacks the route audience or scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: SOLD_OUT for missing or insufficient inventory, IDEMPOTENCY_CONFLICT for different inputs
+            under the same key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              examples:
+                soldOut:
+                  value:
+                    code: SOLD_OUT
+                    message: Insufficient stock for this quantity.
+                    fields: {}
+                changedRequest:
+                  value:
+                    code: IDEMPOTENCY_CONFLICT
+                    message: Key already used for another request.
+                    fields: {}
+        '413':
+          description: The request body exceeds 8192 bytes.
+        '415':
+          description: The request must use application/json
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: No work admitted. Repeat after the specified delay. A full room has not allocated a place.
+          headers:
+            Retry-After:
+              required: true
+              description: Minimum wait in seconds
+              schema:
+                type: integer
+                minimum: 1
+                example: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdmissionError'
+              example:
+                code: WAITING_ROOM
+                position: 1
+        '500':
+          description: Unexpected server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          description: Temporary database failure. Retry with the original key to avoid a duplicate hold.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - inventory-service
+  /api/cart/reserve/nearest:
+    post:
+      operationId: reserveNearestStock
+      summary: Reserve from the closest mapped store with enough available stock
+      description: |
+        Provide the buyer's location in decimal degrees. Distances are great-circle distances.
+        The entire quantity must fit at one mapped store. Equal distances use store ID order.
+        A retry replays the original store and reservation, even after expiry or stock changes.
+        A key cannot be shared between this endpoint and explicit-store reservation.
+        Location-based flash requests share one waiting room per product. Retry 429 responses
+        with the same credentials, key and payload once Retry-After has elapsed.
+      security:
+      - inventoryBuyer: []
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        description: One case-sensitive key per intended reservation and buyer. Omit for a fresh attempt.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: \S
+        example: cart-attempt-42
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NearestReserveRequest'
+            example:
+              location:
+                latitude: 18.5204
+                longitude: 73.8567
+              product_id: P001
+              qty: 2
+      responses:
+        '200':
+          description: Reservation and selected store, including on retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NearestReserveResponse'
+        '400':
+          description: Invalid fields, malformed JSON or invalid idempotency header
+        '401':
+          description: Missing or invalid authentication
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+                example: Bearer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Token lacks the route audience or scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: SOLD_OUT when no mapped store has the full quantity, IDEMPOTENCY_CONFLICT for different inputs
+            under the same key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              examples:
+                soldOut:
+                  value:
+                    code: SOLD_OUT
+                    message: Insufficient stock for this quantity.
+                    fields: {}
+                changedRequest:
+                  value:
+                    code: IDEMPOTENCY_CONFLICT
+                    message: Key already used for another request.
+                    fields: {}
+        '413':
+          description: The request body exceeds 8192 bytes.
+        '415':
+          description: The request must use application/json
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: No work admitted. Repeat after the specified delay. A full room has not allocated a place.
+          headers:
+            Retry-After:
+              required: true
+              description: Minimum wait in seconds
+              schema:
+                type: integer
+                minimum: 1
+                example: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdmissionError'
+              example:
+                code: WAITING_ROOM
+                position: 1
+        '500':
+          description: Unexpected server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          description: Temporary database failure. Retry with the original key to avoid a duplicate hold.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - inventory-service
+  /api/stores/{storeId}/products:
+    get:
+      operationId: getStoreProducts
+      summary: List the last projected stock for a store
+      description: 'Products are sorted by product ID and include sold-out items.
+
+        A store with no projected rows returns an empty list. Availability
+
+        can lag writes. Only Inventory can grant a reservation.
+
+        '
+      security:
+      - catalogBuyer: []
+      parameters:
+      - in: path
+        name: storeId
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: \S
+        example: S001
+      responses:
+        '200':
+          description: Last projected stock for this store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreListing'
+              example:
+                store_id: S001
+                products:
+                - product_id: P001
+                  available: 3
+                  inventory_version: 1
+        '400':
+          description: Invalid store ID
+        '401':
+          description: Missing or invalid bearer access token
+        '403':
+          description: Token lacks the route audience or scope.
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          description: Catalog database unavailable on a cache miss
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - catalog-service
+  /api/stores/{storeId}/restock-suggestions:
+    get:
+      operationId: getRestockSuggestions
+      summary: Estimate the units needed to cover future demand at a store
+      description: |
+        Read-only operator report based on confirmed inventory quantities in the configured rolling window.
+        A new evaluation seed resets sales for the product. Products are sorted by suggested_qty descending,
+        then product_id ascending. A store without projected stock returns an empty products list.
+        Results may lag while inventory events are in flight. This operation never changes stock.
+      security:
+        - restockOperator: []
+      parameters:
+        - in: path
+          name: storeId
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: '\S'
+          example: S001
+      responses:
+        '200':
+          description: Demand estimates at one evaluation instant
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestockReport'
+              example:
+                store_id: S001
+                as_of: '2026-12-27T14:33:00Z'
+                window_minutes: 60
+                cover_minutes: 120
+                products:
+                  - product_id: tea
+                    available: 2
+                    inventory_version: 2
+                    units_sold: 3
+                    units_per_hour: 3.0
+                    target_stock: 6
+                    suggested_qty: 4
+        '400':
+          description: Invalid store ID
+        '401':
+          description: Missing or invalid bearer credential
+        '403':
+          description: Insufficient permission for the report
+        '503':
+          description: Catalog database unavailable
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+        - catalog-service
+  /api/checkout:
+    post:
+      operationId: startCheckout
+      summary: Check a reservation and begin payment or replay an earlier checkout
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Case-sensitive and scoped to the buyer. Reuse only with the original reservation.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: \S
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - reservation_id
+              properties:
+                reservation_id:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          $ref: '#/components/responses/Order'
+        '400':
+          description: Missing, repeated or invalid key, malformed request or missing reservation ID
+        '401':
+          description: Invalid or missing bearer token
+        '403':
+          description: Token lacks the route audience or scope.
+        '404':
+          description: Unknown reservation or wrong owner
+        '409':
+          description: Inactive hold, reservation already checked out under another key or key reused for different
+            input
+        '413':
+          description: The request body exceeds 8192 bytes.
+        '415':
+          description: Expected application/json
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          description: Inventory unavailable. Retry the original request with the same key.
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - checkout-service
+      security:
+      - checkoutBuyer: []
+  /api/orders/{id}:
+    get:
+      operationId: getOrder
+      summary: Read the buyer's current order status
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          $ref: '#/components/responses/Order'
+        '400':
+          description: Invalid UUID
+        '401':
+          description: Invalid or missing bearer token
+        '403':
+          description: Token lacks the route audience or scope.
+        '404':
+          description: Unknown order or wrong owner
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - checkout-service
+      security:
+      - checkoutBuyer: []
+  /api/payments/webhook:
+    post:
+      operationId: receivePayment
+      summary: Accept the signed payment result
+      description: 'Sign the ASCII timestamp, one period and the exact request bytes using HMAC-SHA256.
+
+        A repeated event ID with the same order ID and outcome is safe. Delivery is at least once.
+
+        Re-sign retries with a current timestamp and keep the original event ID.
+
+        '
+      security:
+      - webhook: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentEvent'
+            example:
+              event_id: 16d47237-9cb3-4eac-be11-ba6ada8b1cab
+              order_id: d9479cff-50ba-4948-9491-ccbb56d01600
+              status: SUCCESS
+      responses:
+        '200':
+          description: Callback committed or previously accepted. Settlement is asynchronous.
+        '400':
+          description: Invalid event or repeated signature header
+        '401':
+          description: Missing, malformed, stale or incorrect signature
+        '404':
+          description: Unknown order
+        '409':
+          description: Previously used event ID with different fields
+        '413':
+          description: The request body exceeds 8192 bytes.
+        '415':
+          description: Expected application/json
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - checkout-service
+  /api/notifications:
+    get:
+      operationId: listNotifications
+      summary: Read the most recently delivered notifications first
+      security:
+      - notificationBuyer: []
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum inbox items to return
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      - name: before
+        in: query
+        description: Exclusive inbox cursor. Use next_before from the previous page.
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+      responses:
+        '200':
+          description: Items belonging to the authenticated subject. An empty inbox returns an empty list.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - notifications
+                - next_before
+                properties:
+                  notifications:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Notification'
+                  next_before:
+                    type: integer
+                    format: int64
+                    nullable: true
+                    description: Null on the final page
+        '400':
+          description: Invalid cursor or limit
+        '401':
+          description: Missing, expired or invalid access token
+        '403':
+          description: Token lacks the route audience or scope.
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      tags:
+      - notification-worker
+components:
+  securitySchemes:
+    restockOperator:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Requires audience blinkut-catalog and scope restock:read. Buyer tokens do not grant this scope.
+    inventoryBuyer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 'HS256 access token for audience blinkut-inventory with an unexpired exp claim,
+
+        buyer ID in sub and inventory:reserve scope. Issuer is blinkut-eval when evaluation
+
+        is enabled and blinkut otherwise. Evaluation tokens also carry audiences blinkut-catalog, blinkut-checkout
+        and blinkut-notifications, with scopes catalog:read, checkout:order and notifications:read. Keep secrets
+        and test data separate by environment.
+
+        '
+    catalogBuyer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Requires audience blinkut-catalog and scope catalog:read.
+    checkoutBuyer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 'HS256. Requires sub, exp, audience blinkut-checkout, scope checkout:order
+
+        and the configured issuer (blinkut or blinkut-eval).
+
+        '
+    webhook:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: t=<Unix seconds>,v1=<64 hex digits>. Timestamp must be within 300 seconds of the receiver.
+    notificationBuyer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 'HS256 with sub, exp, audience blinkut-notifications, scope notifications:read
+
+        and the configured issuer (blinkut or blinkut-eval).
+
+        '
+  schemas:
+    AdmissionError:
+      type: object
+      required:
+      - code
+      properties:
+        code:
+          type: string
+          enum:
+          - RATE_LIMITED
+          - WAITING_ROOM
+          - WAITING_ROOM_FULL
+          - OVERLOADED
+          - ADMISSION_UNAVAILABLE
+        position:
+          type: integer
+          nullable: true
+          minimum: 1
+          description: Current one-based waiting position. Only present as a number for WAITING_ROOM.
+        message:
+          type: string
+        fields:
+          type: object
+    EvaluationRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - store_id
+      - product_id
+      - stock
+      - users
+      properties:
+        store_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        product_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        stock:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 2147483647
+        users:
+          type: integer
+          minimum: 1
+          maximum: 50000
+        location:
+          $ref: '#/components/schemas/Location'
+    EvaluationResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - users
+      properties:
+        users:
+          type: array
+          minItems: 1
+          maxItems: 50000
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - id
+            - token
+            properties:
+              id:
+                type: string
+                format: uuid
+              token:
+                type: string
+                description: Raw signed JWT. Prefix with Bearer when building the Authorization header.
+                minLength: 1
+    InventoryIdentifier:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: ^(?=.*\S)[^\x00]+$
+    Location:
+      type: object
+      description: Signed decimal degrees. In evaluation setup these are the store coordinates. For nearest reservations they are the delivery coordinates.
+      additionalProperties: false
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+    NearestReserveRequest:
+      type: object
+      additionalProperties: false
+      required: [product_id, qty, location]
+      properties:
+        product_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        qty:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 2147483647
+        location:
+          $ref: '#/components/schemas/Location'
+    NearestReserveResponse:
+      type: object
+      additionalProperties: false
+      required: [reservation_id, store_id]
+      properties:
+        reservation_id:
+          type: string
+          format: uuid
+        store_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+    ReserveRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - store_id
+      - product_id
+      - qty
+      properties:
+        store_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        product_id:
+          $ref: '#/components/schemas/InventoryIdentifier'
+        qty:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 2147483647
+    ReserveResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - reservation_id
+      properties:
+        reservation_id:
+          type: string
+          format: uuid
+    ApiError:
+      type: object
+      additionalProperties: false
+      required:
+      - code
+      - message
+      - fields
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        fields:
+          type: object
+          additionalProperties:
+            type: string
+    RestockReport:
+      type: object
+      additionalProperties: false
+      required: [store_id, as_of, window_minutes, cover_minutes, products]
+      properties:
+        store_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        as_of:
+          type: string
+          format: date-time
+          description: UTC end of the event-time window, inclusive
+        window_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Sales lookback in minutes, excluding the lower boundary
+        cover_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Future minutes of demand to cover
+        products:
+          type: array
+          items:
+            $ref: '#/components/schemas/RestockSuggestion'
+    RestockSuggestion:
+      type: object
+      additionalProperties: false
+      required: [product_id, available, inventory_version, units_sold, units_per_hour, target_stock, suggested_qty]
+      properties:
+        product_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        available:
+          type: integer
+          format: int32
+          minimum: 0
+        inventory_version:
+          type: integer
+          format: int64
+          minimum: 0
+        units_sold:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Confirmed units since the latest seed within the lookback
+        units_per_hour:
+          type: number
+          minimum: 0
+          description: Units sold times 60 divided by window minutes, rounded to four decimal places
+        target_stock:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Ceiling of units sold times cover minutes divided by window minutes
+        suggested_qty:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Target stock minus currently available units, floored at zero
+    StoreListing:
+      type: object
+      additionalProperties: false
+      required:
+      - store_id
+      - products
+      properties:
+        store_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        products:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+    Product:
+      type: object
+      additionalProperties: false
+      required:
+      - product_id
+      - available
+      - inventory_version
+      properties:
+        product_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        available:
+          type: integer
+          format: int32
+          minimum: 0
+        inventory_version:
+          type: integer
+          format: int64
+          minimum: 0
+    Order:
+      type: object
+      required:
+      - id
+      - status
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - PENDING_PAYMENT
+          - CONFIRMING
+          - CONFIRMED
+          - RELEASING
+          - RELEASING_PAID
+          - CANCELLED
+          - REFUND_PENDING
+          - REFUNDED
+          - REVIEW_REQUIRED
+    PaymentEvent:
+      type: object
+      additionalProperties: false
+      required:
+      - event_id
+      - order_id
+      - status
+      properties:
+        event_id:
+          type: string
+          format: uuid
+          description: Unique provider event ID, stable across delivery retries.
+        order_id:
+          type: string
+          format: uuid
+          description: Checkout order ID, also the mock payment identity.
+        status:
+          type: string
+          enum:
+          - SUCCESS
+          - FAILED
+    Notification:
+      type: object
+      required:
+      - id
+      - order_id
+      - event_type
+      - message
+      - occurred_at
+      - delivered_at
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        order_id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+          enum:
+          - OrderConfirmed
+          - OrderCancelled
+          - OrderRefunded
+        message:
+          type: string
+          example: Your order is confirmed.
+        occurred_at:
+          type: string
+          format: date-time
+        delivered_at:
+          type: string
+          format: date-time
+  responses:
+    RateLimited:
+      description: No work admitted. Repeat after the specified delay. A full room has not allocated a place.
+      headers:
+        Retry-After:
+          required: true
+          description: Minimum wait in seconds
+          schema:
+            type: integer
+            minimum: 1
+            example: 1
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdmissionError'
+          example:
+            code: RATE_LIMITED
+            position: null
+    BadGateway:
+      description: Upstream unavailable. Reuse the same idempotency key on a retry.
+    GatewayTimeout:
+      description: Deadline exceeded. The request may have completed downstream. Never change the idempotency key
+        on a retry.
+    Order:
+      description: Same order ID on retry. Status is the latest committed state.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Order'

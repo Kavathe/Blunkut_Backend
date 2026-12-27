@@ -1,0 +1,63 @@
+{{- if .Values.local.enabled }}
+{{- range $role := list "admission" "cache" }}
+{{- $durable := eq $role "admission" }}
+{{- $full := printf "%s-%s" (include "blinkut.base" $) $role }}
+{{- $ctx := dict "root" $ "name" $role }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}
+spec:
+  {{- if $durable }}
+  clusterIP: None
+  {{- end }}
+  selector:
+    {{- include "blinkut.selector" $ctx | nindent 4 }}
+  ports:
+    - {name: redis, port: 6379}
+---
+apiVersion: apps/v1
+kind: {{ ternary "StatefulSet" "Deployment" $durable }}
+metadata:
+  name: {{ $full }}
+spec:
+  {{- if $durable }}
+  serviceName: {{ $full }}
+  {{- end }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "blinkut.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "blinkut.selector" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {fsGroup: 999, runAsUser: 999, runAsGroup: 999}
+      containers:
+        - name: redis
+          image: {{ $.Values.local.redisImage | quote }}
+          {{- if $durable }}
+          args: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          {{- else }}
+          args: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+          {{- end }}
+          ports:
+            - {name: redis, containerPort: 6379}
+          readinessProbe:
+            exec: {command: ["redis-cli", "ping"]}
+            periodSeconds: 4
+            timeoutSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 640Mi}
+  {{- if $durable }}
+  volumeClaimTemplates:
+    {{- include "blinkut.claim" (dict "root" $ "size" $.Values.local.admissionSize) | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}
