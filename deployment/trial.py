@@ -95,8 +95,10 @@ def broker():
     opts=cfg['kafka']['environment']
     props={k[6:].lower().replace('_','.'):str(v) for k,v in opts.items()
            if k.startswith('KAFKA_') and k!='KAFKA_HEAP_OPTS'}
-    props.update({'listeners':'PLAINTEXT://:9092,CONTROLLER://127.0.0.1:9093',
-                  'advertised.listeners':'PLAINTEXT://'+core+':9092',
+    props.update({'listeners':'PLAINTEXT://:9092,LOCAL://127.0.0.1:19092,CONTROLLER://127.0.0.1:9093',
+                  'advertised.listeners':'PLAINTEXT://'+core+':9092,LOCAL://127.0.0.1:19092',
+                  'listener.security.protocol.map':'PLAINTEXT:PLAINTEXT,LOCAL:PLAINTEXT,CONTROLLER:PLAINTEXT',
+                  'inter.broker.listener.name':'LOCAL',
                   'controller.quorum.voters':'1@127.0.0.1:9093',
                   'log.dirs':str(data/'broker'),'log.segment.bytes':'8388608',
                   'log.cleaner.dedupe.buffer.size':'8388608',
@@ -109,9 +111,9 @@ def broker():
     if not (data/'broker/meta.properties').exists():
         subprocess.run([kafka/'kafka-storage.sh','format','-t',opts['CLUSTER_ID'],'-c',conf],check=True)
     start([kafka/'kafka-server-start.sh',conf])
-    wait(local,9092)
+    wait(local,19092)
     topics=cfg['topics']['command'][0].replace('$$','$').replace('/opt/kafka/bin',str(kafka))
-    topics=topics.replace('kafka:9092',local+':9092').replace('--partitions 12','--partitions 3')
+    topics=topics.replace('kafka:9092',local+':19092').replace('--partitions 12','--partitions 3')
     topics=topics.replace('604800000','86400000')
     subprocess.run(['bash','-ec',topics],check=True,timeout=150)
 
