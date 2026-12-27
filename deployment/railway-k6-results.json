@@ -1,0 +1,46 @@
+{
+  "target": "https://blinkut-backend-production.up.railway.app",
+  "script": "deployment/flash.js",
+  "k6": "1.2.3",
+  "gateway_commit": "4b8497a",
+  "read_write_commit": "1b2fa8a",
+  "method": "One unit per buyer, checkout on successful hold. HTTP RPS includes order polling and payment waits. Valid 409 SOLD_OUT and 429 with Retry-After are expected.",
+  "runs": [
+    {
+      "test_log": "time=\"2026-12-27T17:49:09Z\" level=info msg=\"Test store k6-1798393744085\" source=console",
+      "result": "K6 PASSED",
+      "stock": 4,
+      "buyers": 24,
+      "vus": 8,
+      "attempts": 24,
+      "reserved": 4,
+      "confirmed": 4,
+      "sold_out_409": 20,
+      "shed_429": 0,
+      "oversell_count": 0,
+      "http_requests": 33,
+      "http_rps": 1.923,
+      "p95_ms": 1968.446,
+      "reserve_p95_ms": 1074.043,
+      "unexpected_error_percent": 0
+    },
+    {
+      "test_log": "time=\"2026-12-27T17:49:30Z\" level=info msg=\"Test store k6-1798393765476\" source=console",
+      "result": "K6 PASSED",
+      "stock": 12,
+      "buyers": 240,
+      "vus": 24,
+      "attempts": 240,
+      "reserved": 12,
+      "confirmed": 12,
+      "sold_out_409": 228,
+      "shed_429": 0,
+      "oversell_count": 0,
+      "http_requests": 265,
+      "http_rps": 15.841,
+      "p95_ms": 782.861,
+      "reserve_p95_ms": 784.973,
+      "unexpected_error_percent": 0
+    }
+  ]
+}
