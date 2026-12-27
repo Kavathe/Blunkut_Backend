@@ -1,0 +1,234 @@
+# Dedicated laptop lab. Only the gateway is published, on loopback.
+name: blinkut-check
+
+x-build: &build
+  dockerfile: ../deployment/Dockerfile
+  args:
+    MAVEN_OPTS: "-Xmx384m -XX:ActiveProcessorCount=2"
+
+x-env: &env
+  SERVER_ADDRESS: "0.0.0.0"
+  SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "6"
+  SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE: "1"
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  SPRING_KAFKA_LISTENER_CONCURRENCY: "1"
+  JAVA_TOOL_OPTIONS: "-Xms32m -Xmx196m -XX:ActiveProcessorCount=2 -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError"
+  LOGGING_LEVEL_ROOT: WARN
+  LOGGING_LEVEL_COM_BLINKUT: INFO
+
+x-service: &service
+  mem_limit: 448m
+  volumes: ["keys:/lab:ro"]
+  entrypoint:
+    - /bin/sh
+    - -ec
+    - |
+      export INVENTORY_JWT_SECRET_BASE64=`cat /lab/jwt`
+      export CATALOG_JWT_SECRET_BASE64=`cat /lab/jwt`
+      export METRICS_SCRAPE_KEY=`cat /lab/metrics`
+      if [ -f /lab/internal ]; then export INVENTORY_CHECKOUT_KEY=`cat /lab/internal`; fi
+      exec java -jar /app/app.jar
+
+x-deps: &deps
+  db: {condition: service_healthy}
+  topics: {condition: service_completed_successfully}
+  keys: {condition: service_completed_successfully}
+
+services:
+  keys:
+    image: python:3.12-alpine
+    mem_limit: 64m
+    volumes: ["keys:/lab"]
+    command:
+      - python
+      - -c
+      - |
+        from pathlib import Path
+        import base64, secrets
+        for key in ('jwt', 'metrics', 'internal'):
+            p = Path('/lab') / key
+            if not p.exists():
+                p.write_bytes(base64.b64encode(secrets.token_bytes(32)))
+                p.chmod(0o444)
+
+  db:
+    image: postgres:17
+    mem_limit: 320m
+    environment:
+      POSTGRES_PASSWORD: disposable_lab_only
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=50", "-c", "work_mem=2MB"]
+    volumes:
+      - pg:/var/lib/postgresql/data
+      - ./check-databases.sql:/docker-entrypoint-initdb.d/01-databases.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 45
+
+  kafka:
+    image: apache/kafka:4.2.2
+    mem_limit: 640m
+    volumes: ["broker:/var/lib/kafka/data"]
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: "6"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS: "3"
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m -XX:ActiveProcessorCount=2"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", ": > /dev/tcp/127.0.0.1/9092"]
+      interval: 4s
+      timeout: 3s
+      retries: 45
+
+  topics:
+    image: apache/kafka:4.2.2
+    mem_limit: 320m
+    depends_on:
+      kafka: {condition: service_healthy}
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms32m -Xmx128m -XX:ActiveProcessorCount=2"
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        for name in blinkut.inventory.v1 blinkut.orders.v1; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+            --create --if-not-exists --topic "$$name" --partitions 12 \
+            --replication-factor 1 --config cleanup.policy=delete --config retention.ms=604800000
+        done
+
+  admission:
+    image: redis:7.4-alpine
+    mem_limit: 96m
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction"]
+    volumes: ["queue:/data"]
+    healthcheck: &redis-health
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+
+  cache:
+    image: redis:7.4-alpine
+    mem_limit: 96m
+    command: ["redis-server", "--save", "", "--maxmemory", "32mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck: *redis-health
+
+  inventory:
+    <<: *service
+    build: {<<: *build, context: ../inventory-service}
+    depends_on: *deps
+    environment:
+      <<: *env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/inventory
+      INVENTORY_EVAL_ENABLED: "true"
+      INVENTORY_OUTBOX_ENABLED: "true"
+
+  catalog:
+    <<: *service
+    build: {<<: *build, context: ../catalog-service}
+    depends_on:
+      <<: *deps
+      cache: {condition: service_healthy}
+    environment:
+      <<: *env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/catalog
+      SPRING_DATA_REDIS_HOST: cache
+      CATALOG_JWT_ISSUER: blinkut-eval
+
+  checkout:
+    <<: *service
+    build: {<<: *build, context: ../checkout-service}
+    depends_on:
+      <<: *deps
+      inventory: {condition: service_started}
+    environment:
+      <<: *env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/checkout
+      CHECKOUT_INVENTORY_URL: http://inventory:8081
+      CHECKOUT_JWT_ISSUER: blinkut-eval
+      CHECKOUT_OUTBOX_ENABLED: "true"
+      CHECKOUT_MOCK_CALLBACKS: "${LAB_CALLBACKS:-true}"
+      CHECKOUT_PAYMENT_TIMEOUT: "${LAB_TIMEOUT:-2m}"
+      CHECKOUT_MOCK_DELAY: 4s
+      CHECKOUT_MOCK_FAILURE_PERCENT: "0"
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+
+  notifications:
+    <<: *service
+    build: {<<: *build, context: ../notification-worker}
+    depends_on: *deps
+    environment:
+      <<: *env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/notifications
+      NOTIFICATIONS_JWT_ISSUER: blinkut-eval
+
+  gateway:
+    <<: *service
+    build: {<<: *build, context: ../api-gateway}
+    depends_on:
+      inventory: {condition: service_started}
+      catalog: {condition: service_started}
+      checkout: {condition: service_started}
+      notifications: {condition: service_started}
+      admission: {condition: service_healthy}
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      <<: *env
+      INVENTORY_URL: http://inventory:8081
+      CHECKOUT_URL: http://checkout:8083
+      CATALOG_URL: http://catalog:8082
+      NOTIFICATIONS_URL: http://notifications:8084
+      INVENTORY_EVAL_ENABLED: "true"
+      SPRING_DATA_REDIS_HOST: admission
+      SPRING_DATA_REDIS_PORT: "6379"
+      FLASH_PRODUCTS: HOT
+      FLASH_RATE: "1"
+      FLASH_BURST: "1"
+
+  check:
+    image: python:3.12-alpine
+    profiles: [tests]
+    mem_limit: 128m
+    depends_on: [gateway]
+    working_dir: /lab
+    volumes:
+      - ./check_flow.py:/lab/check_flow.py:ro
+      - ../api-gateway:/client:ro
+      - keys:/secrets:ro
+    environment:
+      PYTHONPATH: /client
+    command: ["python", "-Bu", "check_flow.py"]
+
+  load:
+    image: grafana/k6:1.2.3
+    profiles: [tests]
+    depends_on: [gateway]
+    mem_limit: 256m
+    volumes: ["./flash.js:/tests/flash.js:ro"]
+    environment:
+      BASE_URL: http://gateway:8080
+      K6_NO_USAGE_REPORT: "true"
+      STOCK: "${STOCK:-12}"
+      BUYERS: "${BUYERS:-240}"
+      VUS: "${VUS:-24}"
+    command: ["run", "--quiet", "/tests/flash.js"]
+
+volumes:
+  keys:
+  broker:
+  pg:
+  queue:
